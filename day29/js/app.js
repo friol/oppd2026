@@ -6,7 +6,7 @@
   const canvas = $('screen'), ctx = canvas.getContext('2d');
   let W = 512, H = 342, image = null, pixels = null;
   const BLACK = 0xff000000, WHITE = 0xffffffff;
-  // The canvas follows the machine: 512x342 (Plus) or the 640x480 video card (Mac II).
+  // The canvas follows the machine: 512x342 (Plus) or the video card's screen (Mac II).
   function setScreenSize(w, h) {
     if (image && w === W && h === H) return;
     W = w; H = h;
@@ -36,6 +36,7 @@
     hdAct: [0, 0],
     speed: STORE.load('speed', '1'),
     ram: STORE.load('ram', '4'),
+    screen: STORE.load('screen', '640x480'),           // Mac II monitor size
     zoom: STORE.load('zoom', 'fit'),
     fastBoot: STORE.load('fastBoot', true),
     sound: STORE.load('sound', true),
@@ -97,6 +98,7 @@
     if (!M.rams.includes(S.ram)) S.ram = '4';
     const mac = M.Machine().create({
       ramSize: parseInt(S.ram) * 1024 * 1024,
+      screen: S.screen,
       pram: pram ? Uint8Array.from(pram) : null,
       hooks: {
         sound: s => SOUND.push(s),
@@ -179,6 +181,8 @@
     sel.querySelector('option[value="8"]').hidden = S.model !== 'ii';
     if (!MODELS[S.model].rams.includes(S.ram)) { S.ram = '4'; STORE.save('ram', S.ram); }
     sel.value = S.ram;
+    document.querySelectorAll('.ii-only').forEach(e => { e.hidden = S.model !== 'ii'; });
+    $('screenSize').value = S.screen;
   }
 
   /* ---------- disks ---------- */
@@ -437,20 +441,41 @@
   }
 
   /* ---------- screen ---------- */
+  // Only the rows that changed since the last frame are converted and copied to the canvas
+  // (the Mac II's card tracks its video RAM writes; for the Plus the frame buffer is compared
+  // with a copy of the last one). After a new canvas or machine everything is drawn.
+  let drawnMac = null, drawnImage = null, lastScreen = null;
   function draw() {
     if (!S.mac) return;
-    if (S.mac.render) { S.mac.render(pixels); ctx.putImageData(image, 0, 0); return; }
-    const scr = S.mac.screen();
-    let p = 0;
-    for (let i = 0; i < scr.length; i++) {
-      const b = scr[i];
-      pixels[p] = b & 0x80 ? BLACK : WHITE; pixels[p + 1] = b & 0x40 ? BLACK : WHITE;
-      pixels[p + 2] = b & 0x20 ? BLACK : WHITE; pixels[p + 3] = b & 0x10 ? BLACK : WHITE;
-      pixels[p + 4] = b & 0x08 ? BLACK : WHITE; pixels[p + 5] = b & 0x04 ? BLACK : WHITE;
-      pixels[p + 6] = b & 0x02 ? BLACK : WHITE; pixels[p + 7] = b & 0x01 ? BLACK : WHITE;
-      p += 8;
+    const full = drawnMac !== S.mac || drawnImage !== image;
+    drawnMac = S.mac; drawnImage = image;
+    const runs = S.mac.render ? S.mac.render(pixels, full) : drawPlus(full);
+    for (const [y0, y1] of runs) ctx.putImageData(image, 0, 0, 0, y0, W, y1 - y0);
+  }
+  function drawPlus(full) {
+    const scr = S.mac.screen(), rb = W / 8, runs = [];
+    if (full || !lastScreen || lastScreen.length !== scr.length) { lastScreen = new Uint8Array(scr.length); full = true; }
+    for (let y = 0; y < H; y++) {
+      const o = y * rb;
+      if (!full) {
+        let same = true;
+        for (let x = 0; x < rb; x++) if (scr[o + x] !== lastScreen[o + x]) { same = false; break; }
+        if (same) continue;
+      }
+      let p = y * W;
+      for (let x = 0; x < rb; x++) {
+        const b = scr[o + x];
+        lastScreen[o + x] = b;
+        pixels[p] = b & 0x80 ? BLACK : WHITE; pixels[p + 1] = b & 0x40 ? BLACK : WHITE;
+        pixels[p + 2] = b & 0x20 ? BLACK : WHITE; pixels[p + 3] = b & 0x10 ? BLACK : WHITE;
+        pixels[p + 4] = b & 0x08 ? BLACK : WHITE; pixels[p + 5] = b & 0x04 ? BLACK : WHITE;
+        pixels[p + 6] = b & 0x02 ? BLACK : WHITE; pixels[p + 7] = b & 0x01 ? BLACK : WHITE;
+        p += 8;
+      }
+      if (runs.length && runs[runs.length - 1][1] === y) runs[runs.length - 1][1] = y + 1;
+      else runs.push([y, y + 1]);
     }
-    ctx.putImageData(image, 0, 0);
+    return runs;
   }
 
   // "Fit" fills the room the window leaves around the case, the panel and the hint, measured
@@ -696,15 +721,17 @@
     setRom(new Uint8Array(r.bytes), r.name, false);
     toast('Now running the ' + MODELS[model].name + '.');
   };
-  bindSelect('ram', 'ram', () => {
+  // A different memory size or monitor needs a new machine: keep the disks, then start again.
+  function rebuild(msg) {
     if (!S.mac) return;
-    // A different memory size needs a new machine: keep the disks, then start again.
     S.disks.forEach((d, i) => { if (d) S.mac.eject(i); });
     S.mac = null;
     createMachine();
     if (S.running) powerOn();
-    toast('Memory set to ' + S.ram + ' MB: the Mac restarted.');
-  });
+    toast(msg);
+  }
+  bindSelect('ram', 'ram', () => rebuild('Memory set to ' + S.ram + ' MB: the Mac restarted.'));
+  bindSelect('screenSize', 'screen', () => rebuild('Screen set to ' + S.screen.replace('x', ' × ') + ': the Mac restarted.'));
   $('midi').value = S.midi === 'off' ? 'off' : 'synth';
   if (S.midi.startsWith('dev')) S.midi = 'synth';
   midi.setMode(S.midi);
@@ -728,7 +755,7 @@
   };
 
   /* ---------- start ---------- */
-  setScreenSize(S.model === 'ii' ? 640 : 512, S.model === 'ii' ? 480 : 342);
+  { const [w, h] = S.model === 'ii' ? S.screen.split('x').map(Number) : [512, 342]; setScreenSize(w, h); }
   updateModel();
   updateDrives();
   renderLibrary();

@@ -1,8 +1,9 @@
 // Macintosh II: 68020 at 15.67 MHz, 256 KB ROM ($0178), two VIAs, Apple Sound Chip, ADB,
 // IWM (800K drives: the first ROM version has no SuperDrive), NCR 5380 SCSI, Z8530 SCC and
-// a NuBus video card in slot 9. 24-bit mode only (the address map unit ignores the top
-// byte), as the original ROM is not 32-bit clean. No DOM here: the same machine runs in the
-// browser (js/app.js) and in Node (tools/boot.js).
+// a NuBus video card in slot 9 (screen size in opts.screen). The address map unit gives the
+// 24-bit map below and, with VIA 2 PB3 high, the 32-bit one (see phys). No DOM here: the same
+// machine runs in the browser (js/app.js) and in Node (tools/boot.js).
+// 24-bit map:
 //   $000000-$7FFFFF RAM (at power on the ROM shows at 0 until code reaches $800000)
 //   $800000-$8FFFFF ROM          $900000-$EFFFFF NuBus slots 9-E (empty ones: bus error)
 //   $F00000 VIA 1   $F02000 VIA 2   $F04000 SCC   $F06000 SCSI pseudo-DMA   $F10000 SCSI
@@ -83,7 +84,10 @@ const MACII = (() => {
     });
     const asc = ASC.create({ irq() { via2.flag(via2.IFR_CB1); } });
     const card = VIDEOCARD.create({
-      slot: SLOT,
+      slot: SLOT, size: opts.screen,
+      mode32: () => mode32,
+      // The video mode in the card's slot PRAM (XPRAM $46 + 8 x (slot - 9), byte 2).
+      pramMode(v) { const a = 0x46 + 8 * (SLOT - 9) + 2; if (v === undefined) return rtc.pram[a]; rtc.pram[a] = v; },
       r8: a => bus.r8(a >>> 0), w8: (a, v) => bus.w8(a >>> 0, v),
       irq(on) { card.pending = on; if (on) via2.flag(via2.IFR_CA1); },
       trace: hooks.videoTrace
@@ -141,15 +145,19 @@ const MACII = (() => {
     }
     function slotRead(p, size) {
       const { s, off } = slotOf(p);
-      if (s === SLOT) return card.read(off);
+      if (s === SLOT) return card.read(off, p < 0xf0000000);
       CPUGLUE.busError(p, true, size);
       return 0xff;
     }
     function slotWrite(p, v, size) {
       const { s, off } = slotOf(p);
-      if (s === SLOT) { card.write(off, v); return; }
+      if (s === SLOT) { card.write(off, v, p < 0xf0000000); return; }
       CPUGLUE.busError(p, false, size);
     }
+
+    // RAM at 0 for the CPU's fast path (the same bytes in 24- and 32-bit mode below ramSize),
+    // unless the ROM overlay is there.
+    function fastRam() { CPUGLUE.setRam(overlay ? null : ram, ramSize); }
 
     const bus = {
       // RAM mirrors (see bankA): with two banks the ROM writes at the end of RAM and expects
@@ -157,7 +165,7 @@ const MACII = (() => {
       r8(a) {
         const p = phys(a);
         if (p < 0x40000000) { if (overlay) return rom[p & romMask]; const o = p & ramMask; return o < ramSize ? ram[o] : 0; }
-        if (p < 0x50000000) { overlay = false; return rom[p & romMask]; }
+        if (p < 0x50000000) { if (overlay) { overlay = false; fastRam(); } return rom[p & romMask]; }
         if (p < 0x60000000) return io8(p);
         if (p >= 0x90000000) return slotRead(p, 1);
         return 0;
@@ -168,7 +176,7 @@ const MACII = (() => {
           if (overlay) { const o = p & romMask; return (rom[o] << 8) | rom[o + 1]; }
           const o = p & ramMask; return o < ramSize ? (ram[o] << 8) | ram[o + 1] : 0;
         }
-        if (p < 0x50000000) { overlay = false; const o = p & romMask; return (rom[o] << 8) | rom[o + 1]; }
+        if (p < 0x50000000) { if (overlay) { overlay = false; fastRam(); } const o = p & romMask; return (rom[o] << 8) | rom[o + 1]; }
         if (p < 0x60000000) {
           if (byteWise(p & 0x1ffff)) return (io8(p) << 8) | io8(p + 1);
           const v = io8(p); return (v << 8) | v;
@@ -199,6 +207,7 @@ const MACII = (() => {
       intLevel: () => nmi ? 7 : sccIrq ? 4 : via2Irq ? 2 : via1Irq ? 1 : 0,
       resetInstruction() {
         via1.reset(clk); via2.reset(clk); scc.reset(); iwm.reset(); scsi.reset(); asc.reset();
+        card.hideDirectMode();                               // Restart: the ROM starts the screen again
       },
       halted(id) { halted = id; hooks.halted && hooks.halted(id); }
     };
@@ -213,7 +222,7 @@ const MACII = (() => {
       scc.advance(clk);
       while (clk >= sndAt) { if (sndN < SAMPLES) sndOut[sndN++] = asc.sample(); sndAt += LINE; }
       if (clk >= tickAt) { tickAt += FRAME; tick(); }
-      if (clk >= secAt) { secAt += CLOCK; rtc.tick(); via1.flag(via1.IFR_CA2); }
+      if (clk >= secAt) { secAt += CLOCK; rtc.follow(ram); via1.flag(via1.IFR_CA2); }
       adb.run(clk);
       if (clk >= sliceEnd) CPUGLUE.stop();
       schedule();
@@ -241,7 +250,7 @@ const MACII = (() => {
       tickAt = clk + FRAME; secAt = clk + CLOCK; sndAt = clk + LINE;
       halted = 0;
       via1.reset(clk); via2.reset(clk); scc.reset(); iwm.reset(); scsi.reset(); asc.reset(); adb.reset(); card.reset();
-      overlay = true; mode32 = true;
+      overlay = true; mode32 = true; fastRam();
       if (CPUGLUE.fpu) CPUGLUE.fpu.reset();
       CPUGLUE.reset();
       schedule();
@@ -262,7 +271,7 @@ const MACII = (() => {
       loadRom(bytes) { rom = new Uint8Array(0x40000); rom.set(bytes.subarray(0, 0x40000)); romMask = 0x3ffff; },
       reset, run,
       runFrame() { run(FRAME); },
-      render(px) { card.render(px); },
+      render(px, full) { return card.render(px, full); },
       mouse(x, y, down) {
         x = Math.max(0, Math.min(card.W - 1, Math.round(x))); y = Math.max(0, Math.min(card.H - 1, Math.round(y)));
         if (x !== mouseX || y !== mouseY) { mouseX = x; mouseY = y; mouseMoved = true; }

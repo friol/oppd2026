@@ -65,12 +65,35 @@ function sprintf(fmt) {
 
 /* ---- memory: everything goes to CPUGLUE.bus (the Mac address decoder) ---- */
 // The 68000 has 24 address lines; the Mac II's 68020 has 32 (its bus maps them itself).
-function SAER_Memory_get8(a) { return CPUGLUE.bus.r8((a & CPUGLUE.mask) >>> 0); }
-function SAER_Memory_get16(a) { return CPUGLUE.bus.r16((a & CPUGLUE.mask) >>> 0); }
-function SAER_Memory_get32(a) { const m = CPUGLUE.mask, b = CPUGLUE.bus; return ((b.r16((a & m) >>> 0) << 16) | b.r16(((a + 2) & m) >>> 0)) >>> 0; }
-function SAER_Memory_put8(a, v) { CPUGLUE.bus.w8((a & CPUGLUE.mask) >>> 0, v & 0xff); }
-function SAER_Memory_put16(a, v) { CPUGLUE.bus.w16((a & CPUGLUE.mask) >>> 0, v & 0xffff); }
-function SAER_Memory_put32(a, v) { const m = CPUGLUE.mask, b = CPUGLUE.bus; b.w16((a & m) >>> 0, (v >>> 16) & 0xffff); b.w16(((a + 2) & m) >>> 0, v & 0xffff); }
+// Fast path: below glueRamTop the address is plain RAM (glueRam[a]), as the machine says
+// through CPUGLUE.setRam whenever its ROM overlay changes; most accesses, instruction
+// fetches included, are there and skip the address decoder. glueRamTop = 0 turns it off.
+var glueRam = new Uint8Array(4), glueRamTop = 0, glueMask = 0xffffff, glueBus = null;
+function SAER_Memory_get8(a) {
+  a = (a & glueMask) >>> 0;
+  return a < glueRamTop ? glueRam[a] : glueBus.r8(a);
+}
+function SAER_Memory_get16(a) {
+  a = (a & glueMask) >>> 0;
+  return a + 1 < glueRamTop ? (glueRam[a] << 8) | glueRam[a + 1] : glueBus.r16(a);
+}
+function SAER_Memory_get32(a) {
+  a = (a & glueMask) >>> 0;
+  return a + 3 < glueRamTop ? ((glueRam[a] << 24) | (glueRam[a + 1] << 16) | (glueRam[a + 2] << 8) | glueRam[a + 3]) >>> 0 : ((glueBus.r16(a) << 16) | glueBus.r16(((a + 2) & glueMask) >>> 0)) >>> 0;
+}
+function SAER_Memory_put8(a, v) {
+  a = (a & glueMask) >>> 0;
+  if (a < glueRamTop) glueRam[a] = v; else glueBus.w8(a, v & 0xff);
+}
+function SAER_Memory_put16(a, v) {
+  a = (a & glueMask) >>> 0;
+  if (a + 1 < glueRamTop) { glueRam[a] = v >> 8; glueRam[a + 1] = v; } else glueBus.w16(a, v & 0xffff);
+}
+function SAER_Memory_put32(a, v) {
+  a = (a & glueMask) >>> 0;
+  if (a + 3 < glueRamTop) { const r = glueRam; r[a] = v >>> 24; r[a + 1] = v >> 16; r[a + 2] = v >> 8; r[a + 3] = v; return; }
+  glueBus.w16(a, (v >>> 16) & 0xffff); glueBus.w16(((a + 2) & glueMask) >>> 0, v & 0xffff);
+}
 var SAER_Memory_getInst16 = SAER_Memory_get16;
 var SAER_Memory_getInst32 = SAER_Memory_get32;
 
@@ -190,11 +213,12 @@ var CPUGLUE = {
   // model: 68000 (Mac Plus, 24-bit addresses) or 68020 (Mac II: full 32-bit addresses, which
   // its bus maps as the address map unit does in 24- or 32-bit mode).
   init(bus, model) {
-    this.bus = bus;
+    this.bus = bus; glueBus = bus; glueRamTop = 0;
     this.fpu = null;
     SAEV_config.cpu.model = model || SAEC_Config_CPU_Model_68000;
     SAEV_config.cpu.addressSpace24 = SAEV_config.cpu.model < SAEC_Config_CPU_Model_68020;
     this.mask = SAEV_config.cpu.addressSpace24 ? 0xffffff : 0xffffffff;
+    glueMask = this.mask;
     SAER.cpu = new SAEO_CPU();
     const err = SAER.cpu.setup();
     if (err !== SAEE_None) throw new Error('68000 core setup failed: ' + err);
@@ -210,6 +234,9 @@ var CPUGLUE = {
   stop() { SAEF_setSpcFlags(SAEC_spcflag_BRK); },
   irqChanged() { SAEF_setSpcFlags(SAEC_spcflag_INT); },
   regs() { return SAER_CPU_regs; },
+  // The machine's RAM that the CPU reaches directly at addresses below top (top = 0: none,
+  // e.g. while the ROM overlay covers address 0).
+  setRam(ram, top) { glueRam = ram || glueRam; glueRamTop = ram ? Math.min(top, ram.length) : 0; },
   setPC(pc) { SAER_CPU_setPC(pc >>> 0); },
   // A bus error on the access in progress (empty NuBus slots): the core unwinds and takes
   // exception 2.

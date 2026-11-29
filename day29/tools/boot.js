@@ -12,7 +12,7 @@ if (!romPath) { console.log('usage: node tools/boot.js <rom> [disk] [seconds] [o
 const soundFrames = [];
 const romBytes = new Uint8Array(fs.readFileSync(romPath));
 const Machine = romBytes.length >= 0x40000 ? MACII : MAC;     // 256 KB ROM: Macintosh II
-const mac = Machine.create({ ramSize: (parseInt(process.env.RAM_MB || '4') * 1048576),
+const mac = Machine.create({ ramSize: (parseInt(process.env.RAM_MB || '4') * 1048576), screen: process.env.SCREEN,
   hooks: {
     ejected: (n, d) => { global.ej = d; console.log('[eject] drive', n, d && d.name); },
     halted: id => console.log('[halt]', id),
@@ -49,7 +49,7 @@ function savePng(file) {
 // Mac II: the video card's pixels, as an RGB PNG.
 function savePngColor(file) {
   const W = mac.W, H = mac.H, px = new Uint32Array(W * H);
-  mac.render(px);
+  mac.render(px, true);
   const raw = Buffer.alloc((W * 3 + 1) * H);
   for (let y = 0; y < H; y++) {
     raw[y * (W * 3 + 1)] = 0;

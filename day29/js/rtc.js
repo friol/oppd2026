@@ -69,6 +69,19 @@ const RTC = (() => {
       port,
       data: () => dataOut,
       tick() { seconds = (seconds + 1) >>> 0; },
+      // Once a second (emulated): follow the computer's clock, not the emulated one, which runs
+      // fast at Max speed and slow when the computer cannot keep up. The Mac reads the RTC only
+      // at start-up and then counts seconds in the low-memory global Time ($20C), which the
+      // Finder and the Alarm Clock show: it is set too, once the system has set it up (within
+      // two days of the real time, so a start-up memory test is left alone).
+      follow(ram) {
+        seconds = macNow() >>> 0;
+        const t = ((ram[0x20c] << 24) | (ram[0x20d] << 16) | (ram[0x20e] << 8) | ram[0x20f]) >>> 0;
+        const v = (seconds - 1) >>> 0;                    // the one-second interrupt adds 1
+        if (t !== v && Math.abs(t - v) < 2 * 86400) {
+          ram[0x20c] = v >>> 24; ram[0x20d] = (v >> 16) & 255; ram[0x20e] = (v >> 8) & 255; ram[0x20f] = v & 255;
+        }
+      },
       pram,
       load(bytes) { if (bytes && bytes.length === 256) pram.set(bytes); },
       sync() { seconds = macNow() >>> 0; },

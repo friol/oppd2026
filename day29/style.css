@@ -93,7 +93,7 @@ body.captured #screen { box-shadow: 0 0 0 1px #000, 0 0 0 3px rgba(224, 166, 74,
   line-height: 1.5;
   padding: 20px;
 }
-.screen-msg[hidden] { display: none; }
+.screen-msg[hidden], .ii-only[hidden] { display: none; }
 .screen-msg p { margin: 2px 0; }
 .screen-msg .big { font-size: 19px; color: #f1ece0; margin-bottom: 8px; }
 .screen-msg .btn { margin-top: 16px; }

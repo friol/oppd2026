@@ -33,7 +33,7 @@ const MAC = (() => {
         const was = overlay;
         portA = v;
         overlay = (v & 0x10) !== 0;
-        if (was !== overlay) CPUGLUE.debug && console.log('overlay', overlay);
+        if (was !== overlay) fastRam();
       },
       portB(v) { portB = v; rtc.port(v); },
       inA: () => 0x80,                                 // PA7: SCC wait/request idle
@@ -127,7 +127,7 @@ const MAC = (() => {
         // jump to the ROM right after RESET, which works either way.)
         const keep = overlay;
         via.reset(clk); scc.reset(); iwm.reset(); scsi.reset();
-        overlay = keep;
+        overlay = keep; fastRam();
       },
       halted(id) { halted = id; hooks.halted && hooks.halted(id); }
     };
@@ -141,7 +141,7 @@ const MAC = (() => {
       scc.advance(clk);
       if (clk >= sndAt) soundLines(Math.min(clk, vblAt - 1));
       if (clk >= vblAt) { soundLines(vblAt - 1); vblAt += FRAME; vbl(); }
-      if (clk >= secAt) { secAt += CLOCK; rtc.tick(); via.flag(via.IFR_CA2); }
+      if (clk >= secAt) { secAt += CLOCK; rtc.follow(ram); via.flag(via.IFR_CA2); }
       kbd.run(clk);
       if (clk >= sliceEnd) CPUGLUE.stop();
       schedule();
@@ -183,6 +183,9 @@ const MAC = (() => {
       sndAt = vblAt - FRAME + LINE - 96;      // during the horizontal blanking of each line
     }
 
+    // RAM at 0 for the CPU's fast path, unless the ROM overlay is there.
+    function fastRam() { CPUGLUE.setRam(overlay ? null : ram, ramSize); }
+
     /* ---- public ---- */
     function reset() {
       clk = Math.ceil(clk / FRAME) * FRAME;
@@ -191,7 +194,7 @@ const MAC = (() => {
       sndLine = 0; sndAt = clk + LINE - 96;
       halted = 0;
       via.reset(clk); scc.reset(); iwm.reset(); kbd.reset(); scsi.reset();
-      overlay = true;
+      overlay = true; fastRam();
       CPUGLUE.reset();
       schedule();
     }
